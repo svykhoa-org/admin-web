@@ -32,83 +32,24 @@ up in the `production/` runner and is loaded from its `CLAUDE.md`. Dev server ru
 - **Axios directly, NO TanStack Query.** Unlike `svykhoa-client`, admin does not use a query cache — services in `src/services/<Domain>/` are called directly; manage loading/error yourself and keep state in `src/store/` (zustand). Don't introduce TanStack Query to match client.
 - **antd v6** (client is on v5). Component APIs can differ between the two majors — verify against v6 when you copy a pattern from client.
 - **FE role/permission checks are UI only.** `ProtectedRoute` admits staff (super_admin/admin) and the layout hides menus and shows a 403 page per module permission (`src/router/routePermissions.ts`), but real authorization is enforced server-side — never rely on FE guards for access control. A new admin route must be added to `routePermissions.ts`.
-- **Cross-project awareness.** When the API contract changes on `svykhoa-server`, update the matching service + model/type here to stay in sync (workspace runner's doctrine §0.9).
+- **Cross-project awareness.** When the API contract changes on `svykhoa-server`, update the matching service + model/type here to stay in sync.
 - **Verify** by exercising the path in the running app (`:5174`), not just typecheck.
 
-Behavioral guidelines to reduce common LLM coding mistakes. Merge with project-specific instructions as needed.
+## Behavioral guidelines
 
-**Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment.
-
-## 1. Think Before Coding
-
-**Don't assume. Don't hide confusion. Surface tradeoffs.**
-
-Before implementing:
-
-- State your assumptions explicitly. If uncertain, ask.
-- If multiple interpretations exist, present them - don't pick silently.
-- If a simpler approach exists, say so. Push back when warranted.
-- If something is unclear, stop. Name what's confusing. Ask.
-
-## 2. Simplicity First
-
-**Minimum code that solves the problem. Nothing speculative.**
-
-- No features beyond what was asked.
-- No abstractions for single-use code.
-- No "flexibility" or "configurability" that wasn't requested.
-- No error handling for impossible scenarios.
-- If you write 200 lines and it could be 50, rewrite it.
-
-Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, simplify.
-
-## 3. Surgical Changes
-
-**Touch only what you must. Clean up only your own mess.**
-
-When editing existing code:
-
-- Don't "improve" adjacent code, comments, or formatting.
-- Don't refactor things that aren't broken.
-- Match existing style, even if you'd do it differently.
-- If you notice unrelated dead code, mention it - don't delete it.
-
-When your changes create orphans:
-
-- Remove imports/variables/functions that YOUR changes made unused.
-- Don't remove pre-existing dead code unless asked.
-
-The test: Every changed line should trace directly to the user's request.
-
-## 4. Goal-Driven Execution
-
-**Define success criteria. Loop until verified.**
-
-Transform tasks into verifiable goals:
-
-- "Add validation" → "Write tests for invalid inputs, then make them pass"
-- "Fix the bug" → "Write a test that reproduces it, then make it pass"
-- "Refactor X" → "Ensure tests pass before and after"
-
-For multi-step tasks, state a brief plan:
-
-```
-1. [Step] → verify: [check]
-2. [Step] → verify: [check]
-3. [Step] → verify: [check]
-```
-
-Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
-
----
-
-**These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
+- **Think before coding.** State assumptions; surface multiple interpretations; prefer the simpler
+  approach and say so.
+- **Simplicity first.** Minimum code; no speculative abstraction or unrequested flexibility.
+- **Surgical changes.** Touch only what the request needs; match existing style; don't refactor
+  working code the change doesn't require. Remove only the imports/variables your change orphaned.
+- **Verify.** Admin has no test runner (`package.json` scripts: `lint`, `build`, `format:check`) —
+  verify with `npm run lint` + `npm run build` and by exercising the path at `:5174`.
 
 <!-- gitnexus:start -->
 
 # GitNexus — Code Intelligence
 
-This project is indexed by GitNexus as **svykhoa-admin** (2494 symbols, 4605 relationships, 157 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
+This project is indexed by GitNexus as **svykhoa-admin** (2872 symbols, 5336 relationships, 177 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
 
 > If any GitNexus tool warns the index is stale, run `npx gitnexus analyze` in terminal first.
 
