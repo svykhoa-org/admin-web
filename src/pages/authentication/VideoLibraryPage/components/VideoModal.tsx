@@ -1,10 +1,21 @@
-import { UploadSingleVideo } from '@/components/Upload/UploadSingleVideo'
-import { createVideo, updateVideo, type CreateVideoInput, type VideoDto } from '@/services/Video'
+import {
+  EMPTY_VIDEO_SOURCE_PICK,
+  VideoSourceUploader,
+  type VideoSourcePick,
+  type VideoSourceUploaderHandle,
+} from '@/components/VideoSourceUpload'
+import {
+  createVideo,
+  getVideo,
+  updateVideo,
+  type CreateVideoInput,
+  type VideoDto,
+} from '@/services/Video'
 import { listUser } from '@/services/User'
 import type { User } from '@/models/User'
 import { getApiErrorMessage } from '@/utils/apiResponse'
 import { App, Form, Input, InputNumber, Modal, Select } from 'antd'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 interface Props {
   open: boolean
@@ -14,7 +25,6 @@ interface Props {
 }
 
 interface FormValues {
-  assetId: string
   title: string
   description?: string
   authorId?: string
@@ -22,12 +32,25 @@ interface FormValues {
 }
 
 export const VideoModal = ({ open, video, onClose, onSuccess }: Props) => {
-  const { message } = App.useApp()
+  const { message, modal } = App.useApp()
   const [form] = Form.useForm<FormValues>()
   const [isSubmitting, setIsSubmitting] = useState(false)
-  const [assetId, setAssetId] = useState<string | undefined>(undefined)
+  const [pick, setPick] = useState<VideoSourcePick>(EMPTY_VIDEO_SOURCE_PICK)
+  // The row may be stale (e.g. saved while the source was still processing).
+  const [detail, setDetail] = useState<VideoDto | null>(null)
   const [users, setUsers] = useState<User[]>([])
+  const uploaderRef = useRef<VideoSourceUploaderHandle>(null)
   const isEditMode = !!video
+  const hasNewUpload = !!(pick.taskId || pick.sourceId)
+  // Only a detail fetched for this very video counts (the modal is reused across rows).
+  const current = detail && detail.id === video?.id ? detail : video
+  const blockedReason = hasNewUpload
+    ? pick.deliverable
+      ? null
+      : 'Chờ video tải lên xong để lưu'
+    : isEditMode
+      ? null
+      : 'Vui lòng tải lên video'
 
   useEffect(() => {
     listUser({ pageSize: 200 })
@@ -44,19 +67,29 @@ export const VideoModal = ({ open, video, onClose, onSuccess }: Props) => {
         authorId: video.authorId ?? undefined,
         durationMinutes: video.durationMinutes,
       })
-      setAssetId(video.assetId)
     } else {
       form.resetFields()
-      setAssetId(undefined)
+    }
+    setDetail(null)
+    setPick(EMPTY_VIDEO_SOURCE_PICK)
+    if (!video) return
+    let stale = false
+    getVideo({ id: video.id })
+      .then(data => {
+        if (!stale) setDetail(data)
+      })
+      .catch(() => undefined)
+    return () => {
+      stale = true
     }
   }, [open, video, form])
 
   const handleSubmit = async (values: FormValues) => {
-    const effectiveAssetId = assetId
-    if (!effectiveAssetId) {
-      void message.warning('Vui lòng tải lên video trước khi lưu.')
+    if (blockedReason) {
+      void message.warning(blockedReason)
       return
     }
+    const newSourceId = hasNewUpload ? pick.sourceId : null
 
     setIsSubmitting(true)
     try {
@@ -67,11 +100,13 @@ export const VideoModal = ({ open, video, onClose, onSuccess }: Props) => {
           description: values.description?.trim() || undefined,
           authorId: values.authorId || undefined,
           durationMinutes: values.durationMinutes,
+          // Only when the file was replaced; the video keeps its id.
+          videoSourceId: newSourceId ?? undefined,
         })
         void message.success('Cập nhật video thành công')
       } else {
         const payload: CreateVideoInput = {
-          assetId: effectiveAssetId,
+          videoSourceId: newSourceId!,
           title: values.title,
           description: values.description?.trim() || undefined,
           authorId: values.authorId || undefined,
@@ -80,6 +115,7 @@ export const VideoModal = ({ open, video, onClose, onSuccess }: Props) => {
         await createVideo(payload)
         void message.success('Tạo video thành công')
       }
+      uploaderRef.current?.release()
       onSuccess()
       onClose()
     } catch (error) {
@@ -87,6 +123,26 @@ export const VideoModal = ({ open, video, onClose, onSuccess }: Props) => {
     } finally {
       setIsSubmitting(false)
     }
+  }
+
+  /** Closing drops an unsaved upload; asks first while its bytes are still being sent. */
+  const handleCancel = () => {
+    if (isSubmitting) return
+    const uploader = uploaderRef.current
+    if (!uploader?.hasUpload()) return onClose()
+    const discardAndClose = async () => {
+      if (await uploader.discard()) onClose()
+      else void message.error('Không huỷ được video vừa tải lên, vui lòng thử lại.')
+    }
+    if (!uploader.isSending()) return void discardAndClose()
+    modal.confirm({
+      title: 'Huỷ video đang tải lên?',
+      content: 'Video chưa được lưu sẽ bị huỷ nếu đóng cửa sổ này.',
+      okText: 'Huỷ video và đóng',
+      cancelText: 'Tiếp tục tải',
+      okButtonProps: { danger: true },
+      onOk: discardAndClose,
+    })
   }
 
   const userOptions = users.map(u => ({ label: u.fullName || u.email, value: u.id }))
@@ -98,19 +154,23 @@ export const VideoModal = ({ open, video, onClose, onSuccess }: Props) => {
       okText={isEditMode ? 'Cập nhật' : 'Tạo mới'}
       cancelText="Huỷ"
       confirmLoading={isSubmitting}
+      okButtonProps={{ disabled: !!blockedReason }}
       onOk={() => form.submit()}
-      onCancel={onClose}
+      onCancel={handleCancel}
+      mask={{ closable: !isSubmitting }}
+      closable={!isSubmitting}
       width={640}
       destroyOnClose
     >
       <Form form={form} layout="vertical" onFinish={handleSubmit} className="mt-4">
-        <Form.Item label="Video">
-          <UploadSingleVideo
-            existingVideoId={isEditMode ? video?.assetId : undefined}
-            label="Video"
-            onVideoReady={id => setAssetId(id)}
-            onVideoRemoved={() => setAssetId(undefined)}
-            size="block"
+        <Form.Item label="Video" extra={blockedReason && hasNewUpload ? blockedReason : undefined}>
+          <VideoSourceUploader
+            ref={uploaderRef}
+            label={form.getFieldValue('title') || video?.title || 'Video mới'}
+            current={current?.videoSource ?? null}
+            legacy={!!current && !current.videoSourceId}
+            disabled={isSubmitting}
+            onChange={setPick}
           />
         </Form.Item>
 
@@ -139,7 +199,11 @@ export const VideoModal = ({ open, video, onClose, onSuccess }: Props) => {
         </Form.Item>
 
         <Form.Item name="durationMinutes" label="Thời lượng (phút)">
-          <InputNumber min={0} style={{ width: '100%' }} placeholder="Số phút" />
+          <InputNumber
+            min={0}
+            style={{ width: '100%' }}
+            placeholder="Để trống: tự lấy theo thời lượng video"
+          />
         </Form.Item>
       </Form>
     </Modal>

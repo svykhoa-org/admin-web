@@ -1,6 +1,12 @@
 import { PdfPreviewModal } from '@/components/ModalVariants/PdfPreviewModal'
 import { DocumentSelect } from '@/components/SelectionVariants'
-import { UploadSingleDocument, UploadSingleVideo } from '@/components/Upload'
+import { UploadSingleDocument } from '@/components/Upload'
+import {
+  EMPTY_VIDEO_SOURCE_PICK,
+  VideoSourceUploader,
+  type VideoSourcePick,
+  type VideoSourceUploaderHandle,
+} from '@/components/VideoSourceUpload'
 import type { ExistingFileData } from '@/components/Upload'
 import { LessonType, type Lesson } from '@/models/Course'
 import type { FileResource } from '@/models/FileResource'
@@ -29,6 +35,7 @@ import {
   Space,
   Switch,
   Tag,
+  Tooltip,
   Typography,
 } from 'antd'
 import { useEffect, useRef, useState } from 'react'
@@ -77,7 +84,7 @@ export const LessonDrawer = ({
   onClose,
   onSaved,
 }: Props) => {
-  const { message } = App.useApp()
+  const { message, modal } = App.useApp()
   const navigate = useNavigate()
   const [form] = Form.useForm()
   const [isSaving, setIsSaving] = useState(false)
@@ -86,16 +93,18 @@ export const LessonDrawer = ({
   const [videoId, setVideoId] = useState<string | undefined>(undefined)
   // videoMode: 'select' = pick existing Video; 'upload' = create new Video inline
   const [videoMode, setVideoMode] = useState<'select' | 'upload'>('select')
-  // For 'upload' mode: the raw assetId from UploadSingleVideo
-  const [uploadedAssetId, setUploadedAssetId] = useState<string | undefined>(undefined)
+  // For 'upload' mode: the new upload to the video provider (unsaved until a Video is created)
+  const [videoPick, setVideoPick] = useState<VideoSourcePick>(EMPTY_VIDEO_SOURCE_PICK)
+  const videoUploaderRef = useRef<VideoSourceUploaderHandle>(null)
+  // A Video was created from the upload: it is in the library now, so its title/author are fixed
+  const [createdVideoId, setCreatedVideoId] = useState<string | undefined>(undefined)
   // For 'upload' mode: author + title state
   const [newVideoAuthorId, setNewVideoAuthorId] = useState<string | undefined>(undefined)
   const [newVideoTitle, setNewVideoTitle] = useState<string>('')
   // Prevent duplicate Video creation on repeated submits (upload mode)
   const createdVideoIdRef = useRef<string | undefined>(undefined)
-  // For 'upload' mode: track the assetId that was used to create createdVideoIdRef so we can
-  // detect if the user replaced the video (new upload = different assetId → must re-create)
-  const createdVideoAssetIdRef = useRef<string | undefined>(undefined)
+  // For 'upload' mode: the source used to create createdVideoIdRef, to detect a replaced file
+  const createdVideoSourceIdRef = useRef<string | undefined>(undefined)
 
   // For 'select' mode: video options fetched from listVideos
   const [videoOptions, setVideoOptions] = useState<VideoDto[]>([])
@@ -112,6 +121,12 @@ export const LessonDrawer = ({
   const [quizzes, setQuizzes] = useState<CourseQuizSummaryItem[] | null>(null)
 
   const lessonType = Form.useWatch('type', form) as LessonType | undefined
+  // New-video mode: saving waits for the bytes, unless the video was already created.
+  const waitingForUpload =
+    lessonType === LessonType.VIDEO &&
+    videoMode === 'upload' &&
+    !createdVideoId &&
+    !(videoPick.sourceId && videoPick.deliverable)
   const selectedQuizId = Form.useWatch('quizId', form) as string | undefined
 
   // Populate / reset form when drawer opens
@@ -119,11 +134,12 @@ export const LessonDrawer = ({
     if (!open) return
 
     // Reset video-upload state on every open
-    setUploadedAssetId(undefined)
+    setVideoPick(EMPTY_VIDEO_SOURCE_PICK)
+    setCreatedVideoId(undefined)
     setNewVideoAuthorId(undefined)
     setNewVideoTitle('')
     createdVideoIdRef.current = undefined
-    createdVideoAssetIdRef.current = undefined
+    createdVideoSourceIdRef.current = undefined
     setCurrentVideo(null)
 
     if (mode === 'edit' && initialData) {
@@ -242,15 +258,58 @@ export const LessonDrawer = ({
     }
   }
 
+  const switchVideoMode = (next: 'select' | 'upload') => {
+    setVideoMode(next)
+    // Clear the opposite mode's selection
+    if (next === 'select') {
+      setVideoPick(EMPTY_VIDEO_SOURCE_PICK)
+      setCreatedVideoId(undefined)
+      setNewVideoTitle('')
+      setNewVideoAuthorId(undefined)
+      createdVideoIdRef.current = undefined
+      createdVideoSourceIdRef.current = undefined
+      // Restore edit-mode selection if switching back
+      if (mode === 'edit' && initialData?.type === LessonType.VIDEO && initialData.contentId) {
+        setVideoId(initialData.contentId)
+      } else {
+        setVideoId(undefined)
+      }
+    } else {
+      setVideoId(undefined)
+    }
+  }
+
+  /** Closing drops an unsaved upload (asks first while its bytes are still being sent). */
+  const requestClose = () => {
+    if (isSaving) return
+    const uploader = videoUploaderRef.current
+    if (!uploader?.hasUpload()) return handleClose()
+    const discardAndClose = async () => {
+      if (await uploader.discard()) handleClose()
+      else void message.error('Không huỷ được video vừa tải lên, vui lòng thử lại.')
+    }
+    if (!uploader.isSending()) return void discardAndClose()
+    modal.confirm({
+      title: 'Huỷ video đang tải lên?',
+      content: 'Video chưa được lưu sẽ bị huỷ nếu đóng cửa sổ này.',
+      okText: 'Huỷ video và đóng',
+      cancelText: 'Tiếp tục tải',
+      okButtonProps: { danger: true },
+      zIndex: 1200,
+      onOk: discardAndClose,
+    })
+  }
+
   const handleClose = () => {
     form.resetFields()
     setVideoId(undefined)
     setVideoMode('select')
-    setUploadedAssetId(undefined)
+    setVideoPick(EMPTY_VIDEO_SOURCE_PICK)
+    setCreatedVideoId(undefined)
     setNewVideoAuthorId(undefined)
     setNewVideoTitle('')
     createdVideoIdRef.current = undefined
-    createdVideoAssetIdRef.current = undefined
+    createdVideoSourceIdRef.current = undefined
     setCurrentVideo(null)
     setVideoOptions([])
     setDocMode('upload')
@@ -276,26 +335,35 @@ export const LessonDrawer = ({
             return
           }
         } else {
-          // 'upload' mode: create a new Video learning object from the uploaded asset
-          if (!uploadedAssetId) {
-            void message.warning('Vui lòng upload video trước khi lưu bài học')
-            return
-          }
-          if (!newVideoTitle.trim()) {
-            void message.warning('Vui lòng nhập tiêu đề video')
-            return
-          }
-          // Avoid duplicate creation: reuse if same asset already created a Video this session
-          if (createdVideoIdRef.current && createdVideoAssetIdRef.current === uploadedAssetId) {
+          // 'upload' mode: create a new Video learning object from the uploaded source
+          const uploadedSourceId = videoPick.sourceId
+          if (
+            createdVideoIdRef.current &&
+            uploadedSourceId &&
+            createdVideoSourceIdRef.current === uploadedSourceId
+          ) {
+            // Created on an earlier attempt (the lesson save failed): reuse it whatever its
+            // source does now; the library and publish checks handle a failed source.
             contentId = createdVideoIdRef.current
           } else {
+            if (!uploadedSourceId || !videoPick.deliverable) {
+              void message.warning('Vui lòng chờ video tải lên xong trước khi lưu bài học')
+              return
+            }
+            if (!newVideoTitle.trim()) {
+              void message.warning('Vui lòng nhập tiêu đề video')
+              return
+            }
             const newVideo = await createVideo({
-              assetId: uploadedAssetId,
+              videoSourceId: uploadedSourceId,
               authorId: newVideoAuthorId,
               title: newVideoTitle.trim(),
             })
             createdVideoIdRef.current = newVideo.id
-            createdVideoAssetIdRef.current = uploadedAssetId
+            createdVideoSourceIdRef.current = uploadedSourceId
+            setCreatedVideoId(newVideo.id)
+            // Saved: the source belongs to a library video now, never discard it.
+            videoUploaderRef.current?.release()
             contentId = newVideo.id
           }
         }
@@ -331,7 +399,12 @@ export const LessonDrawer = ({
     } catch (err) {
       if (err && typeof err === 'object' && 'errorFields' in err) return
       const msg = getApiErrorMessage(err, 'Có lỗi xảy ra. Vui lòng thử lại.')
-      void message.error(msg)
+      // The video may already be in the library; saving again reuses it.
+      void message.error(
+        createdVideoIdRef.current
+          ? `Video đã được lưu vào thư viện nhưng chưa tạo được bài học: ${msg}`
+          : msg,
+      )
     } finally {
       setIsSaving(false)
     }
@@ -350,7 +423,9 @@ export const LessonDrawer = ({
         }
         width="80%"
         open={open}
-        onCancel={handleClose}
+        onCancel={requestClose}
+        mask={{ closable: !isSaving }}
+        closable={!isSaving}
         destroyOnClose
         zIndex={1100}
         styles={{
@@ -358,10 +433,19 @@ export const LessonDrawer = ({
         }}
         footer={
           <Space>
-            <Button onClick={handleClose}>Hủy</Button>
-            <Button type="primary" loading={isSaving} onClick={handleSave}>
-              {mode === 'create' ? 'Tạo bài học' : 'Lưu thay đổi'}
+            <Button onClick={requestClose} disabled={isSaving}>
+              Hủy
             </Button>
+            <Tooltip title={waitingForUpload ? 'Chờ video tải lên xong để lưu' : undefined}>
+              <Button
+                type="primary"
+                loading={isSaving}
+                disabled={waitingForUpload}
+                onClick={handleSave}
+              >
+                {mode === 'create' ? 'Tạo bài học' : 'Lưu thay đổi'}
+              </Button>
+            </Tooltip>
           </Space>
         }
       >
@@ -385,7 +469,7 @@ export const LessonDrawer = ({
               >
                 <Select
                   options={lessonTypeOptions}
-                  disabled={mode === 'edit'}
+                  disabled={mode === 'edit' || isSaving}
                   placeholder="Chọn loại"
                 />
               </Form.Item>
@@ -440,29 +524,27 @@ export const LessonDrawer = ({
                   {/* Mode toggle */}
                   <Radio.Group
                     value={videoMode}
+                    disabled={isSaving}
                     onChange={e => {
                       const next = e.target.value as 'select' | 'upload'
-                      setVideoMode(next)
-                      // Clear the opposite mode's selection
-                      if (next === 'select') {
-                        setUploadedAssetId(undefined)
-                        setNewVideoTitle('')
-                        setNewVideoAuthorId(undefined)
-                        createdVideoIdRef.current = undefined
-                        createdVideoAssetIdRef.current = undefined
-                        // Restore edit-mode selection if switching back
-                        if (
-                          mode === 'edit' &&
-                          initialData?.type === LessonType.VIDEO &&
-                          initialData.contentId
-                        ) {
-                          setVideoId(initialData.contentId)
-                        } else {
-                          setVideoId(undefined)
-                        }
-                      } else {
-                        setVideoId(undefined)
+                      const uploader = videoUploaderRef.current
+                      if (next === 'select' && uploader?.hasUpload() && !createdVideoId) {
+                        // Switching away unmounts the uploader, which discards the upload.
+                        modal.confirm({
+                          title: 'Bỏ video vừa tải lên?',
+                          content: 'Video chưa được lưu vào bài học sẽ bị huỷ.',
+                          okText: 'Bỏ video',
+                          cancelText: 'Ở lại',
+                          okButtonProps: { danger: true },
+                          zIndex: 1200,
+                          onOk: async () => {
+                            if (await uploader.discard()) switchVideoMode('select')
+                            else void message.error('Không huỷ được video, vui lòng thử lại.')
+                          },
+                        })
+                        return
                       }
+                      switchVideoMode(next)
                     }}
                     optionType="button"
                     buttonStyle="solid"
@@ -520,31 +602,40 @@ export const LessonDrawer = ({
                   {/* Create new video inline */}
                   {videoMode === 'upload' && (
                     <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                      <UploadSingleVideo
-                        label={form.getFieldValue('title') as string | undefined}
-                        onVideoReady={assetId => {
-                          // Reset created video when a new asset is uploaded
-                          if (assetId !== createdVideoAssetIdRef.current) {
+                      <VideoSourceUploader
+                        ref={videoUploaderRef}
+                        label={
+                          newVideoTitle.trim() ||
+                          (form.getFieldValue('title') as string | undefined) ||
+                          'Video bài học'
+                        }
+                        disabled={isSaving || !!createdVideoId}
+                        onChange={next => {
+                          // A different source than the one a Video was created from → re-create
+                          if (next.sourceId !== createdVideoSourceIdRef.current) {
                             createdVideoIdRef.current = undefined
-                            createdVideoAssetIdRef.current = undefined
+                            createdVideoSourceIdRef.current = undefined
+                            setCreatedVideoId(undefined)
                           }
-                          setUploadedAssetId(assetId)
+                          setVideoPick(next)
                         }}
-                        onVideoRemoved={() => {
-                          setUploadedAssetId(undefined)
-                          createdVideoIdRef.current = undefined
-                          createdVideoAssetIdRef.current = undefined
-                        }}
-                        hideUploadOnFilled={true}
-                        size="block"
                       />
                       <Row gutter={12}>
                         <Col span={16}>
-                          <Form.Item label="Tiêu đề video" style={{ marginBottom: 0 }}>
+                          <Form.Item
+                            label="Tiêu đề video"
+                            style={{ marginBottom: 0 }}
+                            extra={
+                              createdVideoId
+                                ? 'Video đã được tạo trong thư viện; sửa tiêu đề ở Thư viện video.'
+                                : undefined
+                            }
+                          >
                             <Input
                               placeholder="Nhập tiêu đề video..."
                               value={newVideoTitle}
                               onChange={e => setNewVideoTitle(e.target.value)}
+                              disabled={!!createdVideoId}
                             />
                           </Form.Item>
                         </Col>
@@ -561,6 +652,7 @@ export const LessonDrawer = ({
                               }
                               value={newVideoAuthorId}
                               onChange={(val: string) => setNewVideoAuthorId(val)}
+                              disabled={!!createdVideoId}
                               options={authorOptions.map(u => ({
                                 value: u.id,
                                 label: u.fullName || u.email,

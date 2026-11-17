@@ -55,6 +55,8 @@ export interface VideoUploadTask {
   sourceId: string | null
   /** The upload continued a source started earlier (after a reload or a failure). */
   resumed: boolean
+  /** The error can be retried; false when the source itself failed or is gone (pick another file). */
+  retryable: boolean
 }
 
 export interface EnqueueOptions {
@@ -136,6 +138,21 @@ function writeRecord(rt: TaskRuntime, sourceId: string) {
   }
 }
 
+/** The resume record (also the lock name) of an unfinished upload of this source, if any. */
+function recordKeyForSource(sourceId: string): string | null {
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (!key?.startsWith(RECORD_PREFIX)) continue
+      const raw = localStorage.getItem(key)
+      if (raw && (JSON.parse(raw) as { sourceId?: string }).sourceId === sourceId) return key
+    }
+  } catch {
+    /* storage blocked: no record to honour */
+  }
+  return null
+}
+
 function removeRecord(rt: TaskRuntime) {
   try {
     localStorage.removeItem(recordKey(rt))
@@ -204,9 +221,13 @@ async function forgetUploadUrl(sourceId: string) {
 // ─── Cross-tab lock: one writer per file ──────────────────────────────────────
 /** Resolves to a release function, or null when another tab holds the file. */
 function acquireLock(rt: TaskRuntime): Promise<(() => void) | null> {
+  return acquireLockNamed(recordKey(rt))
+}
+
+function acquireLockNamed(name: string): Promise<(() => void) | null> {
   if (typeof navigator === 'undefined' || !navigator.locks) return Promise.resolve(() => {})
   return new Promise(resolve => {
-    void navigator.locks.request(recordKey(rt), { ifAvailable: true }, lock => {
+    void navigator.locks.request(name, { ifAvailable: true }, lock => {
       if (!lock) {
         resolve(null)
         return undefined
@@ -268,6 +289,84 @@ interface VideoUploadActions {
   cancel: (taskId: string) => Promise<void>
   retry: (taskId: string) => void
   dismiss: (taskId: string) => Promise<void>
+  /**
+   * Drops a source no video was saved with (a form closed or the upload cancelled before
+   * saving): stops the upload and deletes the source. Works from the source id alone once the
+   * task is gone. Resolves false when the delete failed (the task, if any, stays retryable).
+   */
+  discard: (target: {
+    taskId?: string | null
+    sourceId?: string | null
+    /** `uploadSessionEpoch()` when the upload started; a later sign-in change leaves it alone. */
+    epoch?: number
+  }) => Promise<boolean>
+}
+
+/**
+ * Deletes a source no task here is running, under the same cross-tab lock as the upload:
+ * 'busy' when another tab holds it (that tab owns the upload), 'failed' when the delete failed.
+ */
+async function abortUnowned(
+  sourceId: string,
+  rt?: TaskRuntime,
+  /** Re-checked once the lock is held: false when the source is no longer this caller's. */
+  stillOurs: () => boolean = () => true,
+): Promise<'done' | 'busy' | 'failed'> {
+  const name = rt ? recordKey(rt) : recordKeyForSource(sourceId)
+  const release = name ? await acquireLockNamed(name) : () => {}
+  if (!release) return 'busy'
+  try {
+    if (!stillOurs()) return 'busy'
+    await abortUpload({ id: sourceId })
+    await forgetUploadUrl(sourceId)
+    if (name) {
+      try {
+        // The same file may have moved on to a newer source: keep that one's record.
+        const raw = localStorage.getItem(name)
+        const recorded = raw ? (JSON.parse(raw) as { sourceId?: string }).sourceId : undefined
+        if (recorded === sourceId) localStorage.removeItem(name)
+      } catch {
+        /* ignore */
+      }
+    }
+    return 'done'
+  } catch (error) {
+    const status = httpStatus(error)
+    return status === 404 || status === 409 ? 'done' : 'failed'
+  } finally {
+    release()
+  }
+}
+
+/** Background retries for a source delete that failed with nothing left on screen to retry it. */
+const ABORT_RETRY_DELAYS = [5000, 30000, 120000]
+/** Bumped on every sign-in change; pending background retries of an older session stop. */
+let sessionEpoch = 0
+/** Bumped whenever a task takes a source; a cleanup scheduled before then stands down. */
+const sourceClaims = new Map<string, number>()
+const claimOf = (sourceId: string) => sourceClaims.get(sourceId) ?? 0
+
+function retryAbortLater(
+  sourceId: string,
+  rt?: TaskRuntime,
+  attempt = 0,
+  epoch = sessionEpoch,
+  claim = claimOf(sourceId),
+) {
+  if (attempt >= ABORT_RETRY_DELAYS.length) return // left for the server's orphan cleanup
+  // Not after a sign-in change (another account's token) nor once another form resumed it.
+  const stillOurs = () => epoch === sessionEpoch && claim === claimOf(sourceId)
+  setTimeout(() => {
+    if (!stillOurs()) return
+    void abortUnowned(sourceId, rt, stillOurs).then(result => {
+      if (result === 'failed') retryAbortLater(sourceId, rt, attempt + 1, epoch, claim)
+    })
+  }, ABORT_RETRY_DELAYS[attempt])
+}
+
+/** Identifies the current sign-in; a form records it when its upload starts. */
+export function uploadSessionEpoch(): number {
+  return sessionEpoch
 }
 
 export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadActions>(
@@ -299,6 +398,7 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
     }
 
     function notifySource(taskId: string, rt: TaskRuntime, sourceId: string) {
+      if (rt.sourceId !== sourceId) sourceClaims.set(sourceId, claimOf(sourceId) + 1)
       rt.sourceId = sourceId
       patch(taskId, { sourceId })
       if (rt.notifiedSourceId === sourceId) return
@@ -309,7 +409,13 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
     function fail(taskId: string, rt: TaskRuntime, message: string, op: 'upload' | 'cancel') {
       rt.failedOp = op
       releaseLock(rt)
-      patch(taskId, { status: 'error', errorMsg: message, speedText: '—', etaText: '—' })
+      patch(taskId, {
+        status: 'error',
+        errorMsg: message,
+        speedText: '—',
+        etaText: '—',
+        retryable: true,
+      })
       pump()
     }
 
@@ -375,6 +481,8 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
         let sourceId = rt.sourceId ?? readRecord(rt)
         let credentials: UploadCredentials | null = null
         if (sourceId) {
+          // Known before any request, so a form closed after a failed resume can still drop it.
+          notifySource(taskId, rt, sourceId)
           try {
             credentials = (await resignUpload({ id: sourceId })).upload
             if (!live()) return
@@ -427,7 +535,17 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
         notifySource(taskId, rt, sourceId)
 
         patch(taskId, { status: 'uploading' })
-        await transfer(taskId, rt, runId, sourceId)
+        try {
+          await transfer(taskId, rt, runId, sourceId)
+        } catch (error) {
+          if (!live() || error instanceof UploadStopped) throw error
+          // The answer to the last chunk can be lost after the provider stored the file; it then
+          // forgets the upload URL and every retry fails. The source status tells the truth.
+          const delivered = await getVideoSource({ id: sourceId })
+            .then(({ source }) => source.status === 'PROCESSING' || source.status === 'READY')
+            .catch(() => false)
+          if (!delivered) throw error
+        }
         if (!live()) return
         await complete(taskId, rt, runId, sourceId)
       } catch (error) {
@@ -560,9 +678,11 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
       if (source.status === 'READY') return patch(taskId, { status: 'ready' })
       if (source.status === 'FAILED') {
         rt.failedOp = null
+        // Retrying would upload the same file to a new source that no saved video points to.
         return patch(taskId, {
           status: 'error',
           errorMsg: source.errorMessage || 'Video xử lý thất bại, vui lòng tải lại file khác.',
+          retryable: false,
         })
       }
       patch(taskId, { status: 'processing' })
@@ -584,6 +704,7 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
               rt.failedOp = null
               return patch(taskId, {
                 status: 'error',
+                retryable: false,
                 errorMsg:
                   status === 404
                     ? 'Nguồn video không còn tồn tại.'
@@ -597,7 +718,13 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
 
     // ── Cancel ──────────────────────────────────────────────────────────────
     /** DELETE the source. Its outcome is always recorded, even though the run is cancelled. */
-    async function abortSource(taskId: string, rt: TaskRuntime, runId: number) {
+    /** `discard` passes `inUseIsDone`: a source a video already uses is not its to delete. */
+    async function abortSource(
+      taskId: string,
+      rt: TaskRuntime,
+      runId: number,
+      inUseIsDone = false,
+    ) {
       const current = () => runtimes.get(taskId) === rt && rt.runId === runId
       const sourceId = rt.sourceId ?? readRecord(rt)
       if (!sourceId) {
@@ -612,7 +739,11 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
         rt.releaseLock = release
       }
       try {
-        await abortUpload({ id: sourceId })
+        await abortUpload({ id: sourceId }).catch((error: unknown) => {
+          const status = httpStatus(error)
+          if (status === 404 || (status === 409 && inUseIsDone)) return // nothing left to delete
+          throw error
+        })
         if (!current()) return
         await forgetUploadUrl(sourceId)
         removeRecord(rt)
@@ -634,6 +765,7 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
     function onSessionChange(userId: string | null) {
       if (userId === sessionUserId) return
       sessionUserId = userId
+      sessionEpoch++
       // Stop locally only: the source may already be attached to a video.
       for (const rt of runtimes.values()) {
         rt.runId++
@@ -692,6 +824,7 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
               errorMsg: userId ? '' : 'Phiên đăng nhập đã hết, vui lòng đăng nhập lại.',
               sourceId: null,
               resumed: false,
+              retryable: false,
             },
           },
         }))
@@ -738,7 +871,8 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
       retry(taskId) {
         const rt = runtimes.get(taskId)
         const task = get().tasks[taskId]
-        if (!rt || task?.status !== 'error' || rt.userId !== sessionUserId) return
+        if (!rt || task?.status !== 'error' || !task.retryable || rt.userId !== sessionUserId)
+          return
         if (rt.failedOp === 'cancel') {
           const runId = ++rt.runId
           rt.cancelled = true
@@ -746,7 +880,7 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
           return
         }
         rt.speedSamples = []
-        patch(taskId, { status: 'queued', errorMsg: '' })
+        patch(taskId, { status: 'queued', errorMsg: '', retryable: false })
         pump()
       },
 
@@ -762,9 +896,45 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
           rt.runId++
           stopRun(rt)
           releaseLock(rt)
+          // Hiding a failed cancel must not drop it: the source would stay with no video using it.
+          const pendingAbort = rt.failedOp === 'cancel' ? (rt.sourceId ?? readRecord(rt)) : null
+          if (task?.status === 'error' && pendingAbort) retryAbortLater(pendingAbort, rt)
         }
         removeTask(taskId)
         pump()
+      },
+
+      async discard({ taskId, sourceId, epoch = sessionEpoch }) {
+        const task = taskId ? get().tasks[taskId] : undefined
+        const rt = taskId ? runtimes.get(taskId) : undefined
+        if (taskId && task && UNFINISHED.includes(task.status)) {
+          await get().cancel(taskId)
+          return get().tasks[taskId]?.status !== 'error'
+        }
+        if (taskId && task && rt) {
+          // Same path as a cancel, so the resume record and the cross-tab lock are honoured.
+          rt.sourceId ??= sourceId ?? null
+          const runId = ++rt.runId
+          rt.cancelled = true
+          stopRun(rt)
+          await abortSource(taskId, rt, runId, true)
+          if (get().tasks[taskId]?.status === 'error') return false
+          if (get().tasks[taskId]) {
+            removeTask(taskId)
+            pump()
+          }
+          return true
+        }
+        // The task is gone (hidden): only the source id is left. 'busy': another tab is
+        // uploading it now, so it is that tab's to keep or drop.
+        // Started under another sign-in: that account's source, never ours to delete.
+        if (!sourceId || epoch !== sessionEpoch) return true
+        const result = await abortUnowned(sourceId, undefined, () => epoch === sessionEpoch)
+        if (result === 'failed') {
+          retryAbortLater(sourceId, undefined, 0, epoch)
+          return false
+        }
+        return true
       },
     }
   },

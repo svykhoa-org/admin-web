@@ -7,6 +7,8 @@ const VIDEO_ENDPOINT = '/videos'
 
 export interface UpdateVideoInput {
   id: string
+  /** Replaces the video file; the video keeps its id. */
+  videoSourceId?: string
   title?: string
   description?: string
   authorId?: string

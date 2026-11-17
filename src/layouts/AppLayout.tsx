@@ -7,7 +7,7 @@ import {
   LogoutOutlined,
   SettingOutlined,
 } from '@ant-design/icons'
-import { UploadTray } from '@/components/UploadTray'
+import { VideoSourceUploadTray } from '@/components/VideoSourceUpload'
 import { useAuthStore } from '@/store/authStore'
 import { UserAvatar } from '@/components/UserAvatar'
 import { hasPermission } from '@/models/Permission'
@@ -234,7 +234,7 @@ export default function AppLayout() {
             />
           )}
         </Content>
-        <UploadTray />
+        <VideoSourceUploadTray />
       </Layout>
     </Layout>
   )

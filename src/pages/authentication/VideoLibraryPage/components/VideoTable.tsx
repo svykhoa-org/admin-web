@@ -1,4 +1,5 @@
 import { ConfirmDeleteModal } from '@/components/ModalVariants/ConfirmDeleteModal'
+import { VideoSourceStatusTag } from '@/components/VideoSourceUpload'
 import { useDelete } from '@/hooks'
 import { deleteVideo, listVideos, type VideoDto } from '@/services/Video'
 import { listUser } from '@/services/User'
@@ -39,6 +40,33 @@ export const VideoTable = () => {
   useEffect(() => {
     void load()
   }, [load])
+
+  // Sources still uploading/encoding change status on the server: refresh quietly until done.
+  const hasPendingSource = videos.some(
+    v => v.videoSource?.status === 'UPLOADING' || v.videoSource?.status === 'PROCESSING',
+  )
+  useEffect(() => {
+    if (!hasPendingSource) return
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const schedule = () => {
+      timer = setTimeout(() => {
+        listVideos({ search: search || undefined, authorId })
+          .then(data => {
+            if (!stopped) setVideos(data)
+          })
+          .catch(() => undefined) // a failed refresh just waits for the next one
+          .finally(() => {
+            if (!stopped) schedule()
+          })
+      }, 15000)
+    }
+    schedule()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
+  }, [hasPendingSource, search, authorId])
 
   useEffect(() => {
     listUser({ pageSize: 200 })
@@ -106,6 +134,12 @@ export const VideoTable = () => {
         ) : (
           <Typography.Text type="secondary">-</Typography.Text>
         ),
+    },
+    {
+      title: 'Trạng thái',
+      key: 'sourceStatus',
+      width: 150,
+      render: (_, record) => <VideoSourceStatusTag status={record.videoSource?.status ?? null} />,
     },
     {
       title: 'Thời lượng (phút)',
