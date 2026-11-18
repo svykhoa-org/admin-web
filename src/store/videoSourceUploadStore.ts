@@ -318,6 +318,7 @@ async function abortUnowned(
   try {
     if (!stillOurs()) return 'busy'
     await abortUpload({ id: sourceId })
+    forgetOwner(sourceId)
     await forgetUploadUrl(sourceId)
     if (name) {
       try {
@@ -342,24 +343,64 @@ async function abortUnowned(
 const ABORT_RETRY_DELAYS = [5000, 30000, 120000]
 /** Bumped on every sign-in change; pending background retries of an older session stop. */
 let sessionEpoch = 0
-/** Bumped whenever a task takes a source; a cleanup scheduled before then stands down. */
-const sourceClaims = new Map<string, number>()
-const claimOf = (sourceId: string) => sourceClaims.get(sourceId) ?? 0
+// ─── Source ownership, shared across tabs ─────────────────────────────────────
+// The task that last took a source (started or resumed it). A cleanup only deletes a source
+// its own task still holds: once another task resumes it here or in another tab, that task's
+// form owns the result. The resume record and the lock cannot tell this alone, since a
+// finished upload drops both before its form saves the video.
+const ownerKey = (sourceId: string) => `vsu-owner:${sourceId}`
+/** Fallback when localStorage is unusable: ownership is then only known within this tab. */
+const memoryOwners = new Map<string, string>()
+
+function claimSource(sourceId: string, taskId: string) {
+  memoryOwners.set(sourceId, taskId)
+  try {
+    localStorage.setItem(ownerKey(sourceId), taskId)
+  } catch {
+    /* storage blocked: this tab still knows */
+  }
+}
+
+function ownerOf(sourceId: string): string | undefined {
+  try {
+    const stored = localStorage.getItem(ownerKey(sourceId))
+    if (stored !== null) return stored
+  } catch {
+    /* storage blocked */
+  }
+  return memoryOwners.get(sourceId)
+}
+
+/** No task recorded (a source from before ownership was tracked) counts as ours. */
+function ownsSource(sourceId: string, taskId: string | null | undefined): boolean {
+  const owner = ownerOf(sourceId)
+  return owner === undefined || owner === taskId
+}
+
+/** The source is gone: nobody owns it any more. */
+function forgetOwner(sourceId: string) {
+  memoryOwners.delete(sourceId)
+  try {
+    localStorage.removeItem(ownerKey(sourceId))
+  } catch {
+    /* ignore */
+  }
+}
 
 function retryAbortLater(
   sourceId: string,
+  taskId: string | null | undefined,
   rt?: TaskRuntime,
   attempt = 0,
   epoch = sessionEpoch,
-  claim = claimOf(sourceId),
 ) {
   if (attempt >= ABORT_RETRY_DELAYS.length) return // left for the server's orphan cleanup
-  // Not after a sign-in change (another account's token) nor once another form resumed it.
-  const stillOurs = () => epoch === sessionEpoch && claim === claimOf(sourceId)
+  // Not after a sign-in change (another account's token) nor once another task took it over.
+  const stillOurs = () => epoch === sessionEpoch && ownsSource(sourceId, taskId)
   setTimeout(() => {
     if (!stillOurs()) return
     void abortUnowned(sourceId, rt, stillOurs).then(result => {
-      if (result === 'failed') retryAbortLater(sourceId, rt, attempt + 1, epoch, claim)
+      if (result === 'failed') retryAbortLater(sourceId, taskId, rt, attempt + 1, epoch)
     })
   }, ABORT_RETRY_DELAYS[attempt])
 }
@@ -398,7 +439,7 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
     }
 
     function notifySource(taskId: string, rt: TaskRuntime, sourceId: string) {
-      if (rt.sourceId !== sourceId) sourceClaims.set(sourceId, claimOf(sourceId) + 1)
+      claimSource(sourceId, taskId)
       rt.sourceId = sourceId
       patch(taskId, { sourceId })
       if (rt.notifiedSourceId === sourceId) return
@@ -738,12 +779,20 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
         if (!release) return fail(taskId, rt, 'File đang được tải lên ở tab khác.', 'cancel')
         rt.releaseLock = release
       }
+      if (!ownsSource(sourceId, taskId)) {
+        // Another task resumed this source (here or in another tab): it is that task's now.
+        rt.sourceId = null
+        releaseLock(rt)
+        patch(taskId, { status: 'cancelled', errorMsg: '', speedText: '—', etaText: '—' })
+        return pump()
+      }
       try {
         await abortUpload({ id: sourceId }).catch((error: unknown) => {
           const status = httpStatus(error)
           if (status === 404 || (status === 409 && inUseIsDone)) return // nothing left to delete
           throw error
         })
+        forgetOwner(sourceId)
         if (!current()) return
         await forgetUploadUrl(sourceId)
         removeRecord(rt)
@@ -898,7 +947,7 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
           releaseLock(rt)
           // Hiding a failed cancel must not drop it: the source would stay with no video using it.
           const pendingAbort = rt.failedOp === 'cancel' ? (rt.sourceId ?? readRecord(rt)) : null
-          if (task?.status === 'error' && pendingAbort) retryAbortLater(pendingAbort, rt)
+          if (task?.status === 'error' && pendingAbort) retryAbortLater(pendingAbort, taskId, rt)
         }
         removeTask(taskId)
         pump()
@@ -929,9 +978,13 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
         // uploading it now, so it is that tab's to keep or drop.
         // Started under another sign-in: that account's source, never ours to delete.
         if (!sourceId || epoch !== sessionEpoch) return true
-        const result = await abortUnowned(sourceId, undefined, () => epoch === sessionEpoch)
+        const result = await abortUnowned(
+          sourceId,
+          undefined,
+          () => epoch === sessionEpoch && ownsSource(sourceId, taskId),
+        )
         if (result === 'failed') {
-          retryAbortLater(sourceId, undefined, 0, epoch)
+          retryAbortLater(sourceId, taskId, undefined, 0, epoch)
           return false
         }
         return true
