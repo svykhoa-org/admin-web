@@ -349,49 +349,42 @@ let sessionEpoch = 0
 // its own task still holds: once another task resumes it here or in another tab, that task's
 // form owns the result. The resume record and the lock cannot tell this alone, since a
 // finished upload drops both before its form saves the video.
-const OWNER_PREFIX = 'vsu-owner:'
-const ownerKey = (sourceId: string) => `${OWNER_PREFIX}${sourceId}`
-/** Long after any form that could still hold the source has closed; then the entry is dropped. */
-const OWNER_TTL_MS = 7 * 24 * 60 * 60 * 1000
-/** Fallback when localStorage is unusable: ownership is then only known within this tab. */
+const ownerKey = (sourceId: string) => `vsu-owner:${sourceId}`
+/**
+ * Used only while localStorage cannot be read at all: no other tab can see this tab's resume
+ * records then either, so ownership never needs to cross tabs. Entries are not expired: an
+ * expired owner would hand delete rights back to an older task. A source's entry is removed
+ * once the source is deleted.
+ */
 const memoryOwners = new Map<string, string>()
 
-/** Stored as `<taskId>@<savedAt>`; null when missing, unreadable or expired. */
-function parseOwner(raw: string | null): string | null {
-  const at = raw?.lastIndexOf('@') ?? -1
-  if (!raw || at < 0 || Date.now() - Number(raw.slice(at + 1)) > OWNER_TTL_MS) return null
-  return raw.slice(0, at)
-}
-
-function pruneOwners() {
-  for (let i = localStorage.length - 1; i >= 0; i--) {
-    const key = localStorage.key(i)
-    if (key?.startsWith(OWNER_PREFIX) && !parseOwner(localStorage.getItem(key))) {
-      localStorage.removeItem(key)
-    }
-  }
-}
-
-/** False when other tabs could not be told (storage full or blocked). */
-function claimSource(sourceId: string, taskId: string): boolean {
-  memoryOwners.set(sourceId, taskId)
+function storageReadable(): boolean {
   try {
-    pruneOwners()
-    localStorage.setItem(ownerKey(sourceId), `${taskId}@${Date.now()}`)
+    localStorage.getItem(ownerKey(''))
     return true
   } catch {
     return false
   }
 }
 
+/** False when other tabs could not be told (storage full): the caller must not take the source. */
+function claimSource(sourceId: string, taskId: string): boolean {
+  try {
+    localStorage.setItem(ownerKey(sourceId), taskId)
+    return true
+  } catch {
+    if (storageReadable()) return false
+    memoryOwners.set(sourceId, taskId)
+    return true
+  }
+}
+
 function ownerOf(sourceId: string): string | undefined {
   try {
-    const stored = parseOwner(localStorage.getItem(ownerKey(sourceId)))
-    if (stored !== null) return stored
+    return localStorage.getItem(ownerKey(sourceId)) ?? undefined
   } catch {
-    /* storage blocked */
+    return memoryOwners.get(sourceId)
   }
-  return memoryOwners.get(sourceId)
 }
 
 /** No task recorded (a source from before ownership was tracked) counts as ours. */
