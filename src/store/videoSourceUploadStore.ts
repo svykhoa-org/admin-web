@@ -333,6 +333,7 @@ async function abortUnowned(
     return 'done'
   } catch (error) {
     const status = httpStatus(error)
+    if (status === 404) forgetOwner(sourceId)
     return status === 404 || status === 409 ? 'done' : 'failed'
   } finally {
     release()
@@ -348,22 +349,44 @@ let sessionEpoch = 0
 // its own task still holds: once another task resumes it here or in another tab, that task's
 // form owns the result. The resume record and the lock cannot tell this alone, since a
 // finished upload drops both before its form saves the video.
-const ownerKey = (sourceId: string) => `vsu-owner:${sourceId}`
+const OWNER_PREFIX = 'vsu-owner:'
+const ownerKey = (sourceId: string) => `${OWNER_PREFIX}${sourceId}`
+/** Long after any form that could still hold the source has closed; then the entry is dropped. */
+const OWNER_TTL_MS = 7 * 24 * 60 * 60 * 1000
 /** Fallback when localStorage is unusable: ownership is then only known within this tab. */
 const memoryOwners = new Map<string, string>()
 
-function claimSource(sourceId: string, taskId: string) {
+/** Stored as `<taskId>@<savedAt>`; null when missing, unreadable or expired. */
+function parseOwner(raw: string | null): string | null {
+  const at = raw?.lastIndexOf('@') ?? -1
+  if (!raw || at < 0 || Date.now() - Number(raw.slice(at + 1)) > OWNER_TTL_MS) return null
+  return raw.slice(0, at)
+}
+
+function pruneOwners() {
+  for (let i = localStorage.length - 1; i >= 0; i--) {
+    const key = localStorage.key(i)
+    if (key?.startsWith(OWNER_PREFIX) && !parseOwner(localStorage.getItem(key))) {
+      localStorage.removeItem(key)
+    }
+  }
+}
+
+/** False when other tabs could not be told (storage full or blocked). */
+function claimSource(sourceId: string, taskId: string): boolean {
   memoryOwners.set(sourceId, taskId)
   try {
-    localStorage.setItem(ownerKey(sourceId), taskId)
+    pruneOwners()
+    localStorage.setItem(ownerKey(sourceId), `${taskId}@${Date.now()}`)
+    return true
   } catch {
-    /* storage blocked: this tab still knows */
+    return false
   }
 }
 
 function ownerOf(sourceId: string): string | undefined {
   try {
-    const stored = localStorage.getItem(ownerKey(sourceId))
+    const stored = parseOwner(localStorage.getItem(ownerKey(sourceId)))
     if (stored !== null) return stored
   } catch {
     /* storage blocked */
@@ -521,6 +544,11 @@ export const useVideoSourceUploadStore = create<VideoUploadState & VideoUploadAc
         // In-session retries use memory first, so a storage failure never forks a new source.
         let sourceId = rt.sourceId ?? readRecord(rt)
         let credentials: UploadCredentials | null = null
+        if (sourceId && ownerOf(sourceId) !== taskId && !claimSource(sourceId, taskId)) {
+          // Another task may still clean this source up and could not be told it is ours now:
+          // upload to a new source instead of risking one it deletes.
+          sourceId = null
+        }
         if (sourceId) {
           // Known before any request, so a form closed after a failed resume can still drop it.
           notifySource(taskId, rt, sourceId)
