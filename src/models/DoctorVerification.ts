@@ -33,7 +33,8 @@ export interface DoctorVerification extends AbstractModel {
 }
 
 // Shape returned by GET /verification/admin/:id (detail + presigned licence URL).
+// `licenseFileUrl` is null when the server holds no viewable file for the profile.
 export interface DoctorVerificationDetail {
   verification: DoctorVerification
-  licenseFileUrl: string
+  licenseFileUrl: string | null
 }

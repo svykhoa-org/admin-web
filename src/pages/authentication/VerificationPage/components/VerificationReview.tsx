@@ -48,8 +48,11 @@ const SensitiveValue = ({ value }: { value?: string | null }) => {
   )
 }
 
-const LicenseFile = ({ url }: { url: string }) => {
+// `url` is null when the server holds no viewable file for this profile
+// (profiles submitted before licence scans moved to the sensitive-file vault).
+const LicenseFile = ({ url }: { url: string | null }) => {
   const [isImage, setIsImage] = useState(true)
+  if (!url) return <Typography.Text type="secondary">Chưa có file</Typography.Text>
   const link = (
     <Button type="link" icon={<LinkOutlined />} href={url} target="_blank" style={{ padding: 0 }}>
       Mở giấy phép
