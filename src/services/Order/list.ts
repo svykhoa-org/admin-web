@@ -6,7 +6,14 @@ import { buildQuery, type QueryInput } from '@/utils/buildQuery'
 
 const ENDPOINT = '/orders'
 
-type OrderSearchFields = 'orderCode' | 'status' | 'productType' | 'userId' | 'productId'
+type OrderSearchFields =
+  | 'orderCode'
+  | 'status'
+  | 'productType'
+  | 'userId'
+  | 'productId'
+  | 'paymentStatus'
+  | 'fulfillmentStatus'
 type OrderSortFields = 'createdAt' | 'updatedAt' | 'paidAt' | 'totalAmount'
 
 export type ListOrderInput = QueryInput<OrderSearchFields, OrderSortFields>

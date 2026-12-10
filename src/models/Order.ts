@@ -71,3 +71,8 @@ export interface Order extends AbstractModel {
   fulfillmentStatus?: FulfillmentProjection | null
   aggregateVersion?: number | null
 }
+
+export interface OrderFulfillmentError {
+  code: string | null
+  message: string | null
+}

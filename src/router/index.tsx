@@ -41,6 +41,7 @@ import { VerificationDetailPage } from '@/pages/authentication/VerificationPage/
 import { EnrollmentProgressPage } from '@/pages/authentication/EnrollmentPage/EnrollmentProgressPage'
 import { OrderDetailPage } from '@/pages/authentication/OrderPage/OrderDetailPage'
 import { OrderListPage } from '@/pages/authentication/OrderPage/OrderListPage'
+import { PaymentTransactionListPage } from '@/pages/authentication/PaymentTransactionPage/PaymentTransactionListPage'
 import { QuizDetailPage } from '@/pages/authentication/QuizPage/QuizDetailPage'
 import { GeneralSettingsPage } from '@/pages/authentication/SettingsPage/GeneralSettingsPage'
 import { SettingsLayout } from '@/pages/authentication/SettingsPage/SettingsLayout'
@@ -242,6 +243,10 @@ const router = createBrowserRouter([
               { index: true, element: <OrderListPage /> },
               { path: RoutePath.OrderDetailPage.route, element: <OrderDetailPage /> },
             ],
+          },
+          {
+            path: RoutePath.PaymentTransactionPage.route,
+            element: <PaymentTransactionListPage />,
           },
           {
             path: RoutePath.UserPage.route,

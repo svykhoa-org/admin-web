@@ -20,6 +20,7 @@ const ROUTE_PERMISSIONS: [prefix: string, permission: Permission][] = [
   ['/document-classify', Permission.Documents],
   ['/document-licenses', Permission.Documents],
   ['/orders', Permission.Orders],
+  ['/payment-transactions', Permission.Orders],
   ['/forum', Permission.Forum],
   ['/settings', Permission.SiteSettings],
 ]

@@ -208,6 +208,12 @@ export const RoutePath = {
     getPath: (id: string) => `/orders/${id}`,
   },
 
+  // Payment transactions needing staff review
+  PaymentTransactionPage: {
+    route: 'payment-transactions',
+    path: '/payment-transactions',
+  },
+
   // Video Library
   VideoLibraryPage: {
     route: 'videos',

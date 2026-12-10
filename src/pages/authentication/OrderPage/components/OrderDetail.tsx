@@ -7,8 +7,13 @@ import {
   OrderProductType,
   OrderStatus,
 } from '@/models/Order'
-import type { Order } from '@/models/Order'
-import { getOrderDetail, refundOrder } from '@/services/Order'
+import type { Order, OrderFulfillmentError } from '@/models/Order'
+import {
+  getOrderDetail,
+  getOrderFulfillmentError,
+  refundOrder,
+  retryOrderFulfillment,
+} from '@/services/Order'
 import { getApiErrorMessage } from '@/utils/apiResponse'
 import { formatOrderAmount } from '@/utils/formatOrderAmount'
 import { formatTimestamp } from '@/utils/time'
@@ -60,6 +65,13 @@ const paymentStatusLabel: Record<OrderPaymentProjection, string> = {
   [OrderPaymentProjection.REVIEW_REQUIRED]: 'Cần kiểm tra',
 }
 
+// Codes the server writes on a failed grant job.
+const fulfillmentErrorLabel: Record<string, string> = {
+  ENTITLEMENT_CONFLICT: 'Người dùng đã có quyền từ đơn khác, hoặc khoá học đã đủ chỗ',
+  PRODUCT_UNAVAILABLE: 'Sản phẩm không còn mở bán (đã gỡ hoặc chưa xuất bản)',
+  FULFILLMENT_FAILED: 'Lỗi hệ thống khi cấp quyền (đã thử lại nhiều lần)',
+}
+
 const fulfillmentStatusLabel: Record<FulfillmentProjection, string> = {
   [FulfillmentProjection.NOT_STARTED]: 'Chưa bắt đầu',
   [FulfillmentProjection.PENDING]: 'Đang cấp quyền',
@@ -78,6 +90,52 @@ export const OrderDetail = ({ id }: Props) => {
   const { execute: executeDetail, data: order, isLoading } = detailRequest
 
   const refundRequest = useRequest((input: { id: string }) => refundOrder(input))
+  const retryRequest = useRequest((input: { id: string }) => retryOrderFulfillment(input))
+  const [loadedFulfillmentError, setLoadedFulfillmentError] = useState<{
+    orderId: string
+    value: OrderFulfillmentError | null
+  } | null>(null)
+  const isFulfillmentFailed = order?.fulfillmentStatus === FulfillmentProjection.FAILED
+  // Keyed by order so a stale answer for another order is never shown.
+  const fulfillmentError =
+    isFulfillmentFailed && loadedFulfillmentError?.orderId === order?.id
+      ? loadedFulfillmentError.value
+      : null
+
+  useEffect(() => {
+    if (!order || !isFulfillmentFailed) return
+    let cancelled = false
+    getOrderFulfillmentError({ id: order.id })
+      .then(value => {
+        if (!cancelled) setLoadedFulfillmentError({ orderId: order.id, value })
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [order, isFulfillmentFailed])
+
+  const handleRetry = useCallback(
+    (currentOrder: Order) => {
+      void modal.confirm({
+        title: 'Cấp lại quyền',
+        content:
+          'Chỉ cấp lại sau khi đã xử lý nguyên nhân lỗi (mở lại khoá học, tăng số chỗ…). Hệ thống sẽ đưa đơn vào hàng đợi cấp quyền.',
+        okText: 'Cấp lại',
+        cancelText: 'Hủy',
+        onOk: async () => {
+          try {
+            await retryRequest.execute({ id: currentOrder.id })
+            void message.success('Đã đưa đơn vào hàng đợi cấp quyền.')
+            void executeDetail(currentOrder.id)
+          } catch (err) {
+            void message.error(getApiErrorMessage(err, 'Không thể cấp lại quyền.'))
+          }
+        },
+      })
+    },
+    [executeDetail, message, modal, retryRequest],
+  )
 
   useEffect(() => {
     if (!id) return
@@ -135,6 +193,28 @@ export const OrderDetail = ({ id }: Props) => {
             Chi tiết đơn hàng
           </Typography.Title>
         </div>
+
+        {isFulfillmentFailed && (
+          <Alert
+            type="error"
+            showIcon
+            message="Không cấp được quyền cho đơn này"
+            description={
+              fulfillmentError
+                ? `${fulfillmentErrorLabel[fulfillmentError.code ?? ''] ?? fulfillmentError.code ?? 'Không rõ nguyên nhân'}${fulfillmentError.message ? ` — ${fulfillmentError.message}` : ''}`
+                : 'Không rõ nguyên nhân.'
+            }
+          />
+        )}
+
+        {order?.paymentStatus === OrderPaymentProjection.REVIEW_REQUIRED && (
+          <Alert
+            type="warning"
+            showIcon
+            message="Thanh toán cần kiểm tra"
+            description="Đã nhận một giao dịch cho đơn này nhưng không khớp (sai số tiền, trễ hạn hoặc trạng thái lạ). Kiểm tra ở mục Giao dịch cần kiểm tra và xử lý thủ công."
+          />
+        )}
 
         {order && (
           <Spin spinning={isLoading}>
@@ -234,11 +314,17 @@ export const OrderDetail = ({ id }: Props) => {
         )}
 
         <Space>
-          {order?.status === OrderStatus.COMPLETED && (
-            <Button danger onClick={() => handleRefund(order)}>
-              Hoàn tiền
+          {order && isFulfillmentFailed && (
+            <Button type="primary" onClick={() => handleRetry(order)}>
+              Cấp lại quyền
             </Button>
           )}
+          {order?.status === OrderStatus.COMPLETED &&
+            order.paymentMethod !== OrderPaymentMethod.FREE && (
+              <Button danger onClick={() => handleRefund(order)}>
+                Hoàn tiền
+              </Button>
+            )}
           <Button onClick={() => navigate('/orders')}>Quay lại</Button>
         </Space>
       </Space>

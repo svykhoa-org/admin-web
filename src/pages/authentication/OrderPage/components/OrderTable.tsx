@@ -47,6 +47,23 @@ const paymentMethodLabelMap: Record<OrderPaymentMethod, string> = {
   [OrderPaymentMethod.FREE]: 'Miễn phí',
 }
 
+// Orders staff must act on: money under review, or a grant that failed.
+type AttentionFilter = 'REVIEW_REQUIRED' | 'FULFILLMENT_FAILED'
+
+const attentionOptions: { label: string; value: AttentionFilter }[] = [
+  { label: 'Cần kiểm tra thanh toán', value: 'REVIEW_REQUIRED' },
+  { label: 'Cấp quyền lỗi', value: 'FULFILLMENT_FAILED' },
+]
+
+const projectionTagColor = (value: string): string => {
+  if (value === OrderPaymentProjection.PAID || value === FulfillmentProjection.FULFILLED) {
+    return 'success'
+  }
+  if (value === OrderPaymentProjection.REVIEW_REQUIRED) return 'warning'
+  if (value === FulfillmentProjection.FAILED) return 'error'
+  return 'processing'
+}
+
 interface ListParams {
   page: number
   pageSize: number
@@ -54,6 +71,7 @@ interface ListParams {
   productType?: OrderProductType
   status?: OrderStatus
   userId?: string
+  attention?: AttentionFilter
 }
 
 export const OrderTable = () => {
@@ -80,6 +98,22 @@ export const OrderTable = () => {
           : {}),
         ...(currentParams.userId
           ? { userId: { operator: 'eq' as const, value: currentParams.userId } }
+          : {}),
+        ...(currentParams.attention === 'REVIEW_REQUIRED'
+          ? {
+              paymentStatus: {
+                operator: 'eq' as const,
+                value: OrderPaymentProjection.REVIEW_REQUIRED,
+              },
+            }
+          : {}),
+        ...(currentParams.attention === 'FULFILLMENT_FAILED'
+          ? {
+              fulfillmentStatus: {
+                operator: 'eq' as const,
+                value: FulfillmentProjection.FAILED,
+              },
+            }
           : {}),
       }
 
@@ -143,21 +177,9 @@ export const OrderTable = () => {
       render: (_, record) =>
         record.paymentStatus ? (
           <div className="flex flex-col gap-1">
-            <Tag
-              color={
-                record.paymentStatus === OrderPaymentProjection.PAID ? 'success' : 'processing'
-              }
-            >
-              {record.paymentStatus}
-            </Tag>
+            <Tag color={projectionTagColor(record.paymentStatus)}>{record.paymentStatus}</Tag>
             {record.fulfillmentStatus && (
-              <Tag
-                color={
-                  record.fulfillmentStatus === FulfillmentProjection.FULFILLED
-                    ? 'success'
-                    : 'processing'
-                }
-              >
+              <Tag color={projectionTagColor(record.fulfillmentStatus)}>
                 {record.fulfillmentStatus}
               </Tag>
             )}
@@ -254,6 +276,17 @@ export const OrderTable = () => {
                 label: statusLabelMap[s],
                 value: s,
               }))}
+            />,
+            <Select
+              key="attention"
+              allowClear
+              placeholder="Cần xử lý"
+              style={{ width: 200 }}
+              value={params.attention}
+              onChange={value =>
+                setParams(current => ({ ...current, attention: value ?? undefined, page: 1 }))
+              }
+              options={attentionOptions}
             />,
             <UserSelect
               key="user"
