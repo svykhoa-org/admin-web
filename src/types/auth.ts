@@ -8,6 +8,5 @@ export interface LoginPayload {
 export interface LoginResponse {
   isTwoFactorRequired: boolean
   accessToken: string
-  refreshToken: string
   user: User
 }

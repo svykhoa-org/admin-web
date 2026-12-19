@@ -1,20 +1,39 @@
 import axios, { type AxiosError, type InternalAxiosRequestConfig } from 'axios'
 import ENV from '@/constants/env'
 
-const ACCESS_TOKEN_KEY = 'access_token'
-const REFRESH_TOKEN_KEY = 'refresh_token'
+// The access token lives in memory only, so it is gone with the tab. The refresh token is an
+// HttpOnly cookie set by the API, which page scripts cannot read.
+let accessToken: string | null = null
 
-export const getAccessToken = () => localStorage.getItem(ACCESS_TOKEN_KEY)
-export const getRefreshToken = () => localStorage.getItem(REFRESH_TOKEN_KEY)
+export const getAccessToken = () => accessToken
 
-export const setTokens = (access: string, refresh: string) => {
-  localStorage.setItem(ACCESS_TOKEN_KEY, access)
-  localStorage.setItem(REFRESH_TOKEN_KEY, refresh)
+export const setAccessToken = (token: string | null) => {
+  accessToken = token
+}
+
+// Sent with every call that sets, uses or clears the refresh cookie. `withCredentials` lets the
+// browser attach/store the cookie on this cross-origin call; the header names this app to the
+// server and, being a custom header, forces a CORS preflight that other sites cannot pass.
+export const AUTH_COOKIE_REQUEST = {
+  withCredentials: true,
+  headers: { 'x-auth-app': 'admin' },
+} as const
+
+// Earlier versions kept both tokens in localStorage. The refresh token left there is traded for
+// the cookie on the next refresh, then both keys are removed.
+const LEGACY_ACCESS_TOKEN_KEY = 'access_token'
+const LEGACY_REFRESH_TOKEN_KEY = 'refresh_token'
+
+export const getLegacyRefreshToken = () => localStorage.getItem(LEGACY_REFRESH_TOKEN_KEY)
+
+const clearLegacyTokens = () => {
+  localStorage.removeItem(LEGACY_ACCESS_TOKEN_KEY)
+  localStorage.removeItem(LEGACY_REFRESH_TOKEN_KEY)
 }
 
 export const clearTokens = () => {
-  localStorage.removeItem(ACCESS_TOKEN_KEY)
-  localStorage.removeItem(REFRESH_TOKEN_KEY)
+  accessToken = null
+  clearLegacyTokens()
 }
 
 const axiosInstance = axios.create({
@@ -36,8 +55,19 @@ const AUTH_STORE_KEY = 'auth-storage'
 
 const REFRESH_LOCK = 'auth-refresh'
 
-// Thrown only when the server has definitively ended the session (no refresh token, or
-// /auth/refresh answered 4xx). A network error or 5xx during refresh is NOT this: the session may
+// Whether a signed-in user is remembered from an earlier page load.
+const hasPersistedUser = () => {
+  try {
+    const stored = JSON.parse(localStorage.getItem(AUTH_STORE_KEY) ?? 'null') as {
+      state?: { user?: unknown }
+    } | null
+    return !!stored?.state?.user
+  } catch {
+    return false
+  }
+}
+
+// Thrown only when the server has definitively ended the session (/auth/refresh answered 4xx). A network error or 5xx during refresh is NOT this: the session may
 // still be valid, so it must not sign the user out.
 class SessionExpiredError extends Error {}
 
@@ -51,23 +81,31 @@ const withRefreshLock = <T>(run: () => Promise<T>): Promise<T> =>
 
 const refreshAccessToken = (failedToken: string | null): Promise<string> =>
   withRefreshLock(async () => {
-    // Another tab (or an earlier request in this one) already refreshed while we waited: the
-    // stored access token is no longer the one that just got a 401, so reuse it.
-    const stored = getAccessToken()
-    if (stored && stored !== failedToken) return stored
+    // An earlier request in this tab already refreshed while we waited: the access token in
+    // memory is no longer the one that just got a 401, so reuse it.
+    const current = getAccessToken()
+    if (current && current !== failedToken) return current
 
-    // No refresh token → not authenticated; don't POST a null token (server rejects it 400).
-    const refreshToken = getRefreshToken()
-    if (!refreshToken) throw new SessionExpiredError()
+    // The refresh token itself travels in the HttpOnly cookie. A token left in localStorage by an
+    // earlier version of the app is sent once in the body, to be traded for that cookie.
+    const legacyRefreshToken = getLegacyRefreshToken()
 
     try {
       // Bare axios so the refresh call itself can't recurse through the interceptor.
-      const { data } = await axios.post<{ data: { accessToken: string; refreshToken: string } }>(
+      const { data } = await axios.post<{ data: { accessToken: string } }>(
         `${ENV.API_BASE_URL}/auth/refresh`,
-        { refreshToken },
-        { headers: { 'Content-Type': 'application/json', 'x-api-key': ENV.API_KEY } },
+        legacyRefreshToken ? { refreshToken: legacyRefreshToken } : {},
+        {
+          ...AUTH_COOKIE_REQUEST,
+          headers: {
+            ...AUTH_COOKIE_REQUEST.headers,
+            'Content-Type': 'application/json',
+            'x-api-key': ENV.API_KEY,
+          },
+        },
       )
-      setTokens(data.data.accessToken, data.data.refreshToken)
+      clearLegacyTokens()
+      setAccessToken(data.data.accessToken)
       return data.data.accessToken
     } catch (refreshError) {
       const status = axios.isAxiosError(refreshError) ? refreshError.response?.status : undefined
@@ -96,7 +134,22 @@ const endSession = () => {
   if (!window.location.pathname.startsWith('/login')) window.location.href = '/login'
 }
 
-axiosInstance.interceptors.request.use((config: InternalAxiosRequestConfig) => {
+axiosInstance.interceptors.request.use(async (config: InternalAxiosRequestConfig) => {
+  // After a reload the user is still remembered but the access token, kept in memory only, is
+  // gone: get one from the refresh cookie before the first request goes out.
+  const isAuthEndpoint = AUTH_ENDPOINTS.some(path => config.url?.includes(path))
+  if (!isAuthEndpoint && !getAccessToken() && hasPersistedUser()) {
+    try {
+      await refreshOnce(null)
+    } catch (refreshError) {
+      if (refreshError instanceof SessionExpiredError) {
+        endSession()
+        return Promise.reject(refreshError)
+      }
+      // Network trouble: let the request go out as it is and fail on its own.
+    }
+  }
+
   if (config.data instanceof FormData) {
     if (typeof config.headers?.set === 'function') {
       config.headers.set('Content-Type', undefined)
