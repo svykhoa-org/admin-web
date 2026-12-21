@@ -19,21 +19,15 @@ export const AUTH_COOKIE_REQUEST = {
   headers: { 'x-auth-app': 'admin' },
 } as const
 
-// Earlier versions kept both tokens in localStorage. The refresh token left there is traded for
-// the cookie on the next refresh, then both keys are removed.
-const LEGACY_ACCESS_TOKEN_KEY = 'access_token'
-const LEGACY_REFRESH_TOKEN_KEY = 'refresh_token'
-
-export const getLegacyRefreshToken = () => localStorage.getItem(LEGACY_REFRESH_TOKEN_KEY)
-
-const clearLegacyTokens = () => {
-  localStorage.removeItem(LEGACY_ACCESS_TOKEN_KEY)
-  localStorage.removeItem(LEGACY_REFRESH_TOKEN_KEY)
+// Earlier versions kept both tokens in localStorage. The server no longer accepts a refresh token
+// from anywhere but the cookie, so whatever is left there is only removed.
+if (typeof localStorage !== 'undefined') {
+  localStorage.removeItem('access_token')
+  localStorage.removeItem('refresh_token')
 }
 
 export const clearTokens = () => {
   accessToken = null
-  clearLegacyTokens()
 }
 
 const axiosInstance = axios.create({
@@ -86,15 +80,12 @@ const refreshAccessToken = (failedToken: string | null): Promise<string> =>
     const current = getAccessToken()
     if (current && current !== failedToken) return current
 
-    // The refresh token itself travels in the HttpOnly cookie. A token left in localStorage by an
-    // earlier version of the app is sent once in the body, to be traded for that cookie.
-    const legacyRefreshToken = getLegacyRefreshToken()
-
     try {
       // Bare axios so the refresh call itself can't recurse through the interceptor.
       const { data } = await axios.post<{ data: { accessToken: string } }>(
         `${ENV.API_BASE_URL}/auth/refresh`,
-        legacyRefreshToken ? { refreshToken: legacyRefreshToken } : {},
+        // Empty body: the refresh token travels in the HttpOnly cookie.
+        {},
         {
           ...AUTH_COOKIE_REQUEST,
           headers: {
@@ -104,7 +95,6 @@ const refreshAccessToken = (failedToken: string | null): Promise<string> =>
           },
         },
       )
-      clearLegacyTokens()
       setAccessToken(data.data.accessToken)
       return data.data.accessToken
     } catch (refreshError) {
