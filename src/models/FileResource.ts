@@ -1,6 +1,7 @@
+// Same values as the API: forms validate records loaded from it against this.
 export enum FileVisibility {
-  PUBLIC = 'public',
-  PRIVATE = 'private',
+  PUBLIC = 'PUBLIC',
+  PRIVATE = 'PRIVATE',
 }
 
 export interface FileResource {
